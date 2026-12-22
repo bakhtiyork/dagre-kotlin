@@ -61,6 +61,25 @@ laid out repeatedly.
 ./gradlew build
 ```
 
+## Performance
+
+The ordering, positioning and network-simplex passes run on integer node indices, and the graph
+store answers its queries without scanning every node or edge, following the speed-ups in the
+[`dagre-swift` fork](https://github.com/bakhtiyork/dagre-swift). Layouts are the same as before that work, which golden
+tests check for every node coordinate and edge point. CPU time on an Apple silicon Mac, best of 3:
+
+| Random graph | Before | After |
+| --- | --- | --- |
+| 250 nodes, 450 edges | 0.47 s | 0.10 s |
+| 500 nodes, 900 edges | 2.5 s | 0.33 s |
+| 1000 nodes, 1800 edges | 14.4 s | 0.71 s |
+| 300 nodes in 20 clusters, 540 edges | 15.2 s | 0.77 s |
+
+Measure with `./gradlew benchmark --args="250,500,1000"`, or `--args="300 20"` for clusters.
+
+Depth-first walks over nodes are iterative, so long chains lay out on a 512 KB thread stack.
+Recursion remains only over cluster nesting depth.
+
 ## Notes
 
 - Node identifiers are strings.
