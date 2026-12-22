@@ -20,9 +20,9 @@ class Graph<NodeLabel : Any, EdgeLabel : Any>(
     private val parents = HashMap<String, String?>()
     /** Children of each node by slot, with the top-level nodes under null. */
     private val childIds = HashMap<String?, TreeMap<Int, String>>().apply { put(null, TreeMap()) }
-    /** How many edges use each name, so [uniqueId] needn't look through all of them. */
-    private val edgeNames = HashMap<String, Int>()
     private var idCounter = 0L
+    /** Edge name -> number of edges carrying it, so [uniqueId] needn't scan every edge. */
+    private val edgeNameCounts = HashMap<String, Int>()
 
     private var defaultNodeLabel: ((String) -> NodeLabel)? = null
     private var defaultEdgeLabel: ((String, String, String?) -> EdgeLabel)? = null
@@ -90,9 +90,9 @@ class Graph<NodeLabel : Any, EdgeLabel : Any>(
         val actual = label ?: defaultEdgeLabel?.invoke(source, target, name)
         if (actual == null) return
         edgeLabels[id] = actual
-        if (id.name != null) edgeNames[id.name] = (edgeNames[id.name] ?: 0) + 1
         outgoing.getValue(id.source) += id
         incoming.getValue(id.target) += id
+        id.name?.let { edgeNameCounts[it] = (edgeNameCounts[it] ?: 0) + 1 }
     }
 
     fun setEdge(edge: EdgeId, label: EdgeLabel? = null) = setEdge(edge.source, edge.target, label, edge.name)
@@ -108,12 +108,12 @@ class Graph<NodeLabel : Any, EdgeLabel : Any>(
 
     private fun removeEdgeById(id: EdgeId) {
         if (edgeLabels.remove(id) == null) return
-        if (id.name != null) {
-            val uses = edgeNames.getValue(id.name) - 1
-            if (uses == 0) edgeNames.remove(id.name) else edgeNames[id.name] = uses
-        }
         outgoing[id.source]?.remove(id)
         incoming[id.target]?.remove(id)
+        id.name?.let { name ->
+            val count = (edgeNameCounts[name] ?: 1) - 1
+            if (count > 0) edgeNameCounts[name] = count else edgeNameCounts.remove(name)
+        }
     }
 
     fun inEdges(id: String, source: String? = null): List<Edge>? = incoming[id]?.asSequence()
@@ -213,7 +213,7 @@ class Graph<NodeLabel : Any, EdgeLabel : Any>(
     internal fun uniqueId(prefix: String): String {
         while (true) {
             val candidate = "$prefix${++idCounter}"
-            if (!hasNode(candidate) && candidate !in edgeNames) return candidate
+            if (!hasNode(candidate) && candidate !in edgeNameCounts) return candidate
         }
     }
 
