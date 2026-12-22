@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 package io.github.bakhtiyork.dagre
 
+import java.util.TreeMap
+
 /**
  * Deterministic directed/undirected, simple/multi, optionally compound graph.
  * Labels are deliberately stored by reference so layout results update callers in place.
@@ -9,12 +11,17 @@ class Graph<NodeLabel : Any, EdgeLabel : Any>(
     val options: GraphOptions = GraphOptions(),
 ) {
     private val nodeLabels = LinkedHashMap<String, NodeLabel>()
-    private val nodeIds = LinkedHashSet<String>()
+    /** Node IDs in insertion order. The slots increase in that order, so they also order subsets such as children. */
+    private val nodeSlots = LinkedHashMap<String, Int>()
+    private var nextSlot = 0
     private val edgeLabels = LinkedHashMap<EdgeId, EdgeLabel>()
     private val incoming = LinkedHashMap<String, MutableList<EdgeId>>()
     private val outgoing = LinkedHashMap<String, MutableList<EdgeId>>()
     private val parents = HashMap<String, String?>()
-    private val childIds = HashMap<String?, LinkedHashSet<String>>().apply { put(null, linkedSetOf()) }
+    /** Children of each node by slot, with the top-level nodes under null. */
+    private val childIds = HashMap<String?, TreeMap<Int, String>>().apply { put(null, TreeMap()) }
+    /** How many edges use each name, so [uniqueId] needn't look through all of them. */
+    private val edgeNames = HashMap<String, Int>()
     private var idCounter = 0L
 
     private var defaultNodeLabel: ((String) -> NodeLabel)? = null
@@ -23,48 +30,49 @@ class Graph<NodeLabel : Any, EdgeLabel : Any>(
     val isDirected: Boolean get() = options.directed
     val isMultigraph: Boolean get() = options.multigraph
     val isCompound: Boolean get() = options.compound
-    val nodeCount: Int get() = nodeIds.size
+    val nodeCount: Int get() = nodeSlots.size
     val edgeCount: Int get() = edgeLabels.size
-    val nodes: List<String> get() = nodeIds.toList()
+    val nodes: List<String> get() = nodeSlots.keys.toList()
     val edges: List<Edge> get() = edgeLabels.keys.map { Edge(it.source, it.target, it.name) }
-    val sources: List<String> get() = nodeIds.filter { incoming[it].isNullOrEmpty() }
-    val sinks: List<String> get() = nodeIds.filter { outgoing[it].isNullOrEmpty() }
+    val sources: List<String> get() = nodeSlots.keys.filter { incoming[it].isNullOrEmpty() }
+    val sinks: List<String> get() = nodeSlots.keys.filter { outgoing[it].isNullOrEmpty() }
 
     fun setDefaultNodeLabel(factory: (String) -> NodeLabel) { defaultNodeLabel = factory }
     fun setDefaultEdgeLabel(factory: (String, String, String?) -> EdgeLabel) { defaultEdgeLabel = factory }
 
     fun setNode(id: String, label: NodeLabel? = null) {
-        if (id in nodeIds) {
+        if (id in nodeSlots) {
             if (label != null) nodeLabels[id] = label
             return
         }
-        nodeIds += id
+        val slot = nextSlot++
+        nodeSlots[id] = slot
         val actual = label ?: defaultNodeLabel?.invoke(id)
         if (actual != null) nodeLabels[id] = actual
         incoming[id] = mutableListOf()
         outgoing[id] = mutableListOf()
         if (isCompound) {
             parents[id] = null
-            childIds[id] = linkedSetOf()
-            childIds.getValue(null) += id
+            childIds[id] = TreeMap()
+            childIds.getValue(null)[slot] = id
         }
     }
 
     fun setNodes(ids: Iterable<String>, label: NodeLabel? = null) = ids.forEach { setNode(it, label) }
     fun node(id: String): NodeLabel? = nodeLabels[id]
     operator fun get(id: String): NodeLabel? = node(id)
-    fun hasNode(id: String): Boolean = id in nodeIds
+    fun hasNode(id: String): Boolean = id in nodeSlots
 
     fun removeNode(id: String) {
-        if (id !in nodeIds) return
+        val slot = nodeSlots[id] ?: return
         (incoming[id].orEmpty() + outgoing[id].orEmpty()).distinct().forEach(::removeEdgeById)
         if (isCompound) {
-            childIds[parents[id]]?.remove(id)
-            childIds[id].orEmpty().toList().forEach { setParent(it, null) }
+            childIds[parents[id]]?.remove(slot)
+            childIds[id].orEmpty().values.toList().forEach { setParent(it, null) }
             childIds.remove(id)
             parents.remove(id)
         }
-        nodeIds.remove(id)
+        nodeSlots.remove(id)
         nodeLabels.remove(id)
         incoming.remove(id)
         outgoing.remove(id)
@@ -82,6 +90,7 @@ class Graph<NodeLabel : Any, EdgeLabel : Any>(
         val actual = label ?: defaultEdgeLabel?.invoke(source, target, name)
         if (actual == null) return
         edgeLabels[id] = actual
+        if (id.name != null) edgeNames[id.name] = (edgeNames[id.name] ?: 0) + 1
         outgoing.getValue(id.source) += id
         incoming.getValue(id.target) += id
     }
@@ -99,6 +108,10 @@ class Graph<NodeLabel : Any, EdgeLabel : Any>(
 
     private fun removeEdgeById(id: EdgeId) {
         if (edgeLabels.remove(id) == null) return
+        if (id.name != null) {
+            val uses = edgeNames.getValue(id.name) - 1
+            if (uses == 0) edgeNames.remove(id.name) else edgeNames[id.name] = uses
+        }
         outgoing[id.source]?.remove(id)
         incoming[id.target]?.remove(id)
     }
@@ -135,17 +148,17 @@ class Graph<NodeLabel : Any, EdgeLabel : Any>(
             if (ancestor == id) throw GraphException.ParentCycle(requireNotNull(parent), id)
             ancestor = parents[ancestor]
         }
-        childIds[parents[id]]?.remove(id)
+        val slot = nodeSlots.getValue(id)
+        childIds[parents[id]]?.remove(slot)
         parents[id] = parent
-        childIds.getOrPut(parent) { linkedSetOf() } += id
+        childIds.getValue(parent)[slot] = id
     }
 
     fun parent(id: String): String? = if (isCompound) parents[id] else null
     fun children(id: String? = null): List<String>? {
         if (!isCompound) return if (id == null) nodes else if (hasNode(id)) emptyList() else null
         if (id != null && !hasNode(id)) return null
-        val children = childIds[id].orEmpty()
-        return nodeIds.filter { it in children }
+        return childIds.getValue(id).values.toList()
     }
 
     fun descendants(id: String): Set<String> {
@@ -200,7 +213,7 @@ class Graph<NodeLabel : Any, EdgeLabel : Any>(
     internal fun uniqueId(prefix: String): String {
         while (true) {
             val candidate = "$prefix${++idCounter}"
-            if (!hasNode(candidate) && edges.none { it.name == candidate }) return candidate
+            if (!hasNode(candidate) && candidate !in edgeNames) return candidate
         }
     }
 

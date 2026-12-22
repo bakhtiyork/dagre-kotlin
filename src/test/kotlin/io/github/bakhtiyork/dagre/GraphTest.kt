@@ -55,6 +55,29 @@ class GraphTest {
         assertEquals("root", graph.lowestCommonAncestor("c", "b"))
     }
 
+    @Test fun `children keep graph order when they move or lose their parent`() {
+        val graph = DagreGraph(GraphOptions(compound = true))
+        listOf("p", "a", "b", "q", "c").forEach { graph.setNode(it, DagreNodeLabel()) }
+        listOf("c", "a", "b").forEach { graph.setParent(it, "p") }
+        assertEquals(listOf("a", "b", "c"), graph.children("p"))
+        graph.setParent("a", "q")
+        graph.setParent("a", "p")
+        assertEquals(listOf("a", "b", "c"), graph.children("p"))
+        assertEquals(emptyList(), graph.children("q"))
+        graph.removeNode("p")
+        assertEquals(listOf("a", "b", "q", "c"), graph.children())
+        assertNull(graph.children("p"))
+    }
+
+    @Test fun `unique ids avoid nodes and edge names in use`() {
+        val graph = DagreGraph(GraphOptions(multigraph = true))
+        graph.setNode("x1", DagreNodeLabel())
+        graph.setEdge("x1", "b", DagreEdgeLabel(), "x2")
+        graph.setEdge("b", "x1", DagreEdgeLabel(), "x2")
+        graph.removeEdge("b", "x1", "x2")
+        assertEquals("x3", graph.uniqueId("x"))
+    }
+
     @Test fun `compound cycles are rejected`() {
         val graph = DagreGraph(GraphOptions(compound = true))
         graph.setParent("b", "a")
