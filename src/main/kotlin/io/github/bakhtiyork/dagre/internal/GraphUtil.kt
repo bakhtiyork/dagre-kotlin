@@ -37,6 +37,38 @@ internal fun addBorderNode(graph: DagreGraph, prefix: String, rank: Int? = null,
     return id
 }
 
+/**
+ * Visits what [neighbors] reaches from [root], depth first, skipping and adding to [visited].
+ * [enter] runs on the way down and [leave] on the way back.
+ * Not recursive, so the length of a graph's paths doesn't matter to a small thread stack.
+ */
+internal inline fun depthFirst(
+    root: String,
+    visited: MutableSet<String>,
+    neighbors: (String) -> List<String>,
+    enter: (String) -> Unit = {},
+    leave: (String) -> Unit = {},
+) {
+    if (!visited.add(root)) return
+    enter(root)
+    val path = arrayListOf(root)
+    val pending = arrayListOf(neighbors(root).iterator())
+    while (path.isNotEmpty()) {
+        val next = pending.last()
+        if (next.hasNext()) {
+            val neighbor = next.next()
+            if (visited.add(neighbor)) {
+                enter(neighbor)
+                path += neighbor
+                pending += neighbors(neighbor).iterator()
+            }
+        } else {
+            pending.removeLast()
+            leave(path.removeLast())
+        }
+    }
+}
+
 internal fun simplify(graph: DagreGraph): DagreGraph {
     val result = DagreGraph(GraphOptions(graph.isDirected, multigraph = false, compound = false))
     graph.nodes.forEach { result.setNode(it, graph.node(it)) }
@@ -60,20 +92,6 @@ internal fun asNonCompoundGraph(graph: DagreGraph): DagreGraph {
         .forEach { result.setEdge(it.source, it.target, graph.edge(it.id), it.name) }
     return result
 }
-
-internal fun buildLayerMatrix(graph: DagreGraph): List<List<String>> {
-    val maxRank = graph.nodes.maxOfOrNull { graph.node(it)?.rank ?: 0 } ?: return emptyList()
-    if (maxRank < 0) return emptyList()
-    val layers = MutableList(maxRank + 1) { mutableListOf<String>() }
-    graph.nodes.forEach { id ->
-        val rank = graph.node(id)?.rank ?: return@forEach
-        if (rank in layers.indices) layers[rank] += id
-    }
-    layers.forEach { layer -> layer.sortBy { graph.node(it)?.order ?: 0 } }
-    return layers
-}
-
-internal fun maxRank(graph: DagreGraph): Int = graph.nodes.maxOfOrNull { graph.node(it)?.rank ?: Int.MIN_VALUE } ?: Int.MIN_VALUE
 
 internal fun normalizeRanks(graph: DagreGraph) {
     val minRank = graph.nodes.mapNotNull { graph.node(it) }

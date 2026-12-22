@@ -61,6 +61,11 @@ class AlgorithmTest {
         }
     }
 
+    private fun crossCount(graph: DagreGraph, layering: List<List<String>>): Int {
+        val indexed = IndexedGraph(graph)
+        return crossCount(layering.map { layer -> layer.map(indexed::indexOf).toIntArray() }, indexed.outgoing())
+    }
+
     private fun graph(vararg edges: Pair<String, String>): DagreGraph = DagreGraph(GraphOptions(multigraph = true)).apply {
         edges.flatMap { listOf(it.first, it.second) }.distinct().forEach { setNode(it, DagreNodeLabel(40.0, 20.0)) }
         edges.forEach { setEdge(it.first, it.second, DagreEdgeLabel()) }

@@ -8,260 +8,317 @@ internal fun initialOrder(graph: DagreGraph): List<List<String>> {
     val max = simple.maxOfOrNull { graph.node(it)?.rank ?: 0 } ?: return emptyList()
     val layers = MutableList(max + 1) { mutableListOf<String>() }
     val visited = hashSetOf<String>()
-    fun dfs(id: String) {
-        if (!visited.add(id)) return
-        graph.node(id)?.rank?.takeIf { it in layers.indices }?.let { layers[it] += id }
-        graph.successors(id).orEmpty().forEach(::dfs)
+    simple.sortedBy { graph.node(it)?.rank ?: 0 }.forEach { root ->
+        depthFirst(root, visited, { graph.successors(it).orEmpty() }, enter = { id ->
+            graph.node(id)?.rank?.takeIf { it in layers.indices }?.let { layers[it] += id }
+        })
     }
-    simple.sortedBy { graph.node(it)?.rank ?: 0 }.forEach(::dfs)
     return layers
 }
 
-internal fun crossCount(graph: DagreGraph, layering: List<List<String>>): Int {
+/** Weighted crossings between the edges of adjacent layers, where [outgoing] gives each node's out-edges. */
+internal fun crossCount(layering: List<IntArray>, outgoing: List<Neighbors>): Int {
+    val positions = IntArray(outgoing.size) { -1 }
     var result = 0
-    for (layer in 1 until layering.size) result += twoLayerCrossCount(graph, layering[layer - 1], layering[layer])
+    for (layer in 1 until layering.size) result += twoLayerCrossCount(layering[layer - 1], layering[layer], outgoing, positions)
     return result
 }
 
-private fun twoLayerCrossCount(graph: DagreGraph, north: List<String>, south: List<String>): Int {
+/** [positions] is scratch space, filled with -1 before and after. */
+private fun twoLayerCrossCount(north: IntArray, south: IntArray, outgoing: List<Neighbors>, positions: IntArray): Int {
     if (south.isEmpty()) return 0
-    val positions = south.withIndex().associate { it.value to it.index }
-    val entries = buildList {
-        north.forEach { id ->
-            graph.outEdges(id).orEmpty().mapNotNull { edge ->
-                positions[edge.target]?.let { it to (graph.edge(edge.id)?.weight ?: 1) }
-            }.sortedBy { it.first }.forEach(::add)
-        }
-    }
-    if (entries.isEmpty()) return 0
+    south.forEachIndexed { index, node -> positions[node] = index }
     var first = 1
     while (first < south.size) first = first shl 1
     val tree = IntArray(2 * first - 1)
     first--
     var crossings = 0
-    entries.forEach { (position, weight) ->
-        var index = position + first
-        tree[index] += weight
-        var sum = 0
-        while (index > 0) {
-            if (index % 2 == 1) sum += tree[index + 1]
-            index = (index - 1) shr 1
+    north.forEach { node ->
+        val edges = outgoing[node]
+        val inSouth = edges.nodes.indices.filter { positions[edges.nodes[it]] >= 0 }.toIntArray()
+        sortedByKey(inSouth) { positions[edges.nodes[it]] }.forEach { edge ->
+            val weight = edges.weights[edge]
+            var index = positions[edges.nodes[edge]] + first
             tree[index] += weight
+            var sum = 0
+            while (index > 0) {
+                if (index % 2 == 1) sum += tree[index + 1]
+                index = (index - 1) shr 1
+                tree[index] += weight
+            }
+            crossings += weight * sum
         }
-        crossings += weight * sum
     }
+    south.forEach { positions[it] = -1 }
     return crossings
 }
 
-private class LayerNode {
-    var order = 0
-    var borderLeft: String? = null
-    var borderRight: String? = null
-}
-private data class LayerEdge(var weight: Int)
-private typealias LayerGraph = Graph<LayerNode, LayerEdge>
-private data class LayerGraphAndRoot(val graph: LayerGraph, val root: String)
-
-private fun buildLayerGraph(main: DagreGraph, rank: Int, incoming: Boolean, nodes: List<String>): LayerGraphAndRoot {
-    var index = 0
-    var root = "_root$index"
-    while (main.hasNode(root)) root = "_root${++index}"
-    val graph = LayerGraph(GraphOptions(multigraph = false, compound = true))
-    graph.setDefaultNodeLabel { id -> LayerNode().also { it.order = main.node(id)?.order ?: 0 } }
-    nodes.forEach { id ->
-        val node = main.node(id) ?: return@forEach
-        val belongs = if (node.minRank != null && node.maxRank != null) rank in node.minRank!!..node.maxRank!! else node.rank == rank
-        if (!belongs) return@forEach
-        val label = LayerNode().also { it.order = node.order }
-        graph.setNode(id, label)
-        if (!graph.hasNode(root)) graph.setNode(root, LayerNode())
-        graph.setParent(id, main.parent(id) ?: root)
-        val edges = if (incoming) main.inEdges(id) else main.outEdges(id)
-        edges.orEmpty().forEach { edge ->
-            val other = if (edge.source == id) edge.target else edge.source
-            val weight = main.edge(edge.id)?.weight ?: 1
-            graph.setEdge(other, id, LayerEdge((graph.edge(other, id)?.weight ?: 0) + weight))
-        }
-        if (node.minRank != null) {
-            label.borderLeft = node.borderLeft[rank]
-            label.borderRight = node.borderRight[rank]
-        }
-    }
-    if (!graph.hasNode(root)) graph.setNode(root, LayerNode())
-    return LayerGraphAndRoot(graph, root)
-}
-
-private data class BaryEntry(
-    val node: String,
-    var barycenter: Double? = null,
-    var weight: Int = 0,
-    var index: Int = 0,
+/**
+ * What sorting one layer reads about a subgraph: its children in that layer apart from the border
+ * nodes, the edges to them from the neighboring layer, and those children's own subgraphs.
+ */
+private class LayerSubgraph(
+    val movable: IntArray,
+    val incoming: List<Neighbors>,
+    val nested: List<LayerSubgraph?>,
+    val borders: Borders?,
 )
-private data class SortResult(var nodes: List<String>, var barycenter: Double? = null, var weight: Int = 0)
-private class MappedEntry(entry: BaryEntry, index: Int) {
-    var indegree = 0
-    val incoming = mutableListOf<MappedEntry>()
-    val outgoing = mutableListOf<MappedEntry>()
-    var nodes = listOf(entry.node)
-    var index = index
-    var barycenter = entry.barycenter
-    var weight = entry.weight
+
+/** A subgraph's border nodes in one layer, with the first neighbor of each when both have one. */
+private class Borders(val left: Int, val right: Int, val neighbors: Pair<Int, Int>?)
+
+/**
+ * Builds the layer graphs that the sweeps sort. [parents] gives each node's parent, with [root]
+ * for the top-level nodes.
+ */
+private class LayerBuilder(private val graph: IndexedGraph, private val parents: IntArray, private val root: Int) {
+    /** The order in which the layer being built first mentions each node, or -1. */
+    private val seen = IntArray(graph.size) { -1 }
+
+    /**
+     * The layer graph of [rank]: its [nodes] under their parents, and an edge to each from every
+     * neighbor in [neighbors] with the weights of parallel edges summed. Children are in the order
+     * the layer first mentions them, whether as a node, a parent or a neighbor.
+     */
+    fun build(rank: Int, nodes: List<Int>, neighbors: List<Neighbors>): LayerSubgraph {
+        val mentioned = mutableListOf<Int>()
+        fun see(node: Int) {
+            if (seen[node] < 0) { seen[node] = mentioned.size; mentioned += node }
+        }
+        val children = hashMapOf<Int, MutableList<Int>>()
+        val incoming = hashMapOf<Int, Neighbors>()
+        nodes.forEach { node ->
+            see(node)
+            if (parents[node] != root) see(parents[node])
+            children.getOrPut(parents[node]) { mutableListOf() } += node
+            neighbors[node].nodes.forEach(::see)
+            incoming[node] = neighbors[node].merged()
+        }
+
+        fun subgraph(node: Int): LayerSubgraph {
+            val label = if (node == root) null else graph.labels[node]
+            val left = label?.borderLeft?.get(rank)?.let(graph::indexOf)
+            val right = label?.borderRight?.get(rank)?.let(graph::indexOf)
+            var movable = sortedByKey(children.getValue(node).toIntArray()) { seen[it] }
+            var borders: Borders? = null
+            if (left != null && right != null) {
+                movable = movable.filter { it != left && it != right }.toIntArray()
+                val leftNeighbor = incoming[left]?.nodes?.firstOrNull()
+                val rightNeighbor = incoming[right]?.nodes?.firstOrNull()
+                borders = Borders(left, right, if (leftNeighbor != null && rightNeighbor != null) leftNeighbor to rightNeighbor else null)
+            }
+            return LayerSubgraph(
+                movable,
+                movable.map(incoming::getValue),
+                movable.map { if (it in children) subgraph(it) else null },
+                borders,
+            )
+        }
+
+        val result = if (root in children) subgraph(root) else LayerSubgraph(IntArray(0), emptyList(), emptyList(), null)
+        mentioned.forEach { seen[it] = -1 }
+        return result
+    }
+
+    private fun Neighbors.merged(): Neighbors {
+        if (nodes.size < 2) return this
+        val weightsByNode = linkedMapOf<Int, Int>()
+        nodes.forEachIndexed { index, node -> weightsByNode[node] = (weightsByNode[node] ?: 0) + weights[index] }
+        return Neighbors(weightsByNode.keys.toIntArray(), weightsByNode.values.toIntArray())
+    }
+}
+
+/** The left-to-right constraints between subgraphs that one sweep collects, without repeats. */
+private class Constraints {
+    private val targets = hashMapOf<Int, LinkedHashMap<Int, Int>>()
+    private var count = 0
+
+    fun add(source: Int, target: Int) {
+        val ofSource = targets.getOrPut(source) { linkedMapOf() }
+        if (target !in ofSource) ofSource[target] = count++
+    }
+
+    /** Constraints between two of [nodes] in the order they were added, as positions in [nodes]. */
+    fun among(nodes: IntArray): List<Pair<Int, Int>> {
+        if (nodes.none { it in targets }) return emptyList()
+        val positions = hashMapOf<Int, Int>()
+        nodes.forEachIndexed { index, node -> positions[node] = index }
+        val found = sortedMapOf<Int, Pair<Int, Int>>()
+        nodes.forEachIndexed { index, node ->
+            targets[node]?.forEach { (target, number) -> positions[target]?.let { found[number] = index to it } }
+        }
+        return found.values.toList()
+    }
+}
+
+/** One or more children of a subgraph, as positions among its movable ones, that sort as a unit. */
+private class Entry(position: Int, var barycenter: Double?, var weight: Int) {
+    var positions = intArrayOf(position)
+    var index = position
     var merged = false
 }
-private data class ResolvedEntry(val nodes: List<String>, val index: Int, val barycenter: Double?, val weight: Int)
+private class SortResult(val nodes: IntArray, var barycenter: Double? = null, var weight: Int = 0)
 
-private fun sortSubgraph(graph: LayerGraph, node: String, constraints: Graph<Unit, Unit>, biasRight: Boolean): SortResult {
-    var movable = graph.children(node).orEmpty()
-    val left = graph.node(node)?.borderLeft
-    val right = graph.node(node)?.borderRight
-    if (left != null && right != null) movable = movable.filter { it != left && it != right }
-    val entries = movable.mapIndexed { index, id ->
-        val edges = graph.inEdges(id).orEmpty()
+private fun sortSubgraph(subgraph: LayerSubgraph, order: IntArray, constraints: Constraints, biasRight: Boolean): SortResult {
+    val entries = subgraph.incoming.mapIndexed { index, edges ->
         var sum = 0.0
         var weight = 0
-        edges.forEach { edge ->
-            val edgeWeight = graph.edge(edge.id)?.weight ?: 1
-            sum += edgeWeight * (graph.node(edge.source)?.order ?: 0).toDouble()
-            weight += edgeWeight
+        edges.nodes.forEachIndexed { edge, source ->
+            sum += edges.weights[edge] * order[source].toDouble()
+            weight += edges.weights[edge]
         }
-        BaryEntry(id, if (weight > 0) sum / weight else null, weight, index)
-    }.toMutableList()
-    val subgraphs = hashMapOf<String, SortResult>()
-    entries.forEach { entry ->
-        if (!graph.children(entry.node).isNullOrEmpty()) {
-            val subgraph = sortSubgraph(graph, entry.node, constraints, biasRight)
-            subgraphs[entry.node] = subgraph
-            val other = subgraph.barycenter
-            if (other != null) {
-                if (entry.barycenter != null) {
-                    val total = entry.weight + subgraph.weight
-                    entry.barycenter = (entry.barycenter!! * entry.weight + other * subgraph.weight) / total
-                    entry.weight = total
-                } else { entry.barycenter = other; entry.weight = subgraph.weight }
-            }
+        Entry(index, if (weight > 0) sum / weight else null, weight)
+    }
+    val nested = subgraph.nested.mapIndexed { index, child ->
+        if (child == null) return@mapIndexed null
+        val entry = entries[index]
+        val sorted = sortSubgraph(child, order, constraints, biasRight)
+        val other = sorted.barycenter
+        if (other != null) {
+            val own = entry.barycenter
+            if (own != null) {
+                val total = entry.weight + sorted.weight
+                entry.barycenter = (own * entry.weight + other * sorted.weight) / total
+                entry.weight = total
+            } else { entry.barycenter = other; entry.weight = sorted.weight }
+        }
+        sorted
+    }
+    val resolved = resolveConflicts(entries, constraints.among(subgraph.movable))
+    val sorted = ArrayList<Int>(subgraph.movable.size + 2)
+    subgraph.borders?.let { sorted += it.left }
+    sortEntries(resolved, biasRight).forEach { entry ->
+        entry.positions.forEach { position ->
+            val child = nested[position]
+            if (child != null) child.nodes.forEach(sorted::add) else sorted += subgraph.movable[position]
         }
     }
-    val resolved = resolveConflicts(entries, constraints)
-    val sorted = sortEntries(resolved, biasRight).flatMap { subgraphs[it]?.nodes ?: listOf(it) }
-    val result = SortResult(sorted)
-    if (left != null && right != null) {
-        result.nodes = listOf(left) + result.nodes + right
-        val leftOrder = graph.predecessors(left)?.firstOrNull()?.let { graph.node(it)?.order }
-        val rightOrder = graph.predecessors(right)?.firstOrNull()?.let { graph.node(it)?.order }
-        if (leftOrder != null && rightOrder != null) {
-            val bc = result.barycenter ?: 0.0
-            result.barycenter = (bc * result.weight + leftOrder + rightOrder) / (result.weight + 2)
-            result.weight += 2
-        }
+    subgraph.borders?.let { sorted += it.right }
+    val result = SortResult(sorted.toIntArray())
+    subgraph.borders?.neighbors?.let { (left, right) ->
+        result.barycenter = (0.0 + order[left] + order[right]) / 2
+        result.weight = 2
     }
     if (result.barycenter == null) {
         var sum = 0.0
         var weight = 0
-        resolved.forEach { if (it.barycenter != null) { sum += it.barycenter * it.weight; weight += it.weight } }
+        resolved.forEach { entry -> entry.barycenter?.let { sum += it * entry.weight; weight += entry.weight } }
         if (weight > 0) { result.barycenter = sum / weight; result.weight = weight }
     }
     return result
 }
 
-private fun resolveConflicts(entries: List<BaryEntry>, constraints: Graph<Unit, Unit>): List<ResolvedEntry> {
-    val mapped = linkedMapOf<String, MappedEntry>()
-    entries.forEachIndexed { index, entry -> mapped[entry.node] = MappedEntry(entry, index) }
-    constraints.edges.forEach { edge ->
-        val source = mapped[edge.source] ?: return@forEach
-        val target = mapped[edge.target] ?: return@forEach
-        target.indegree++
-        source.outgoing += target
+/** Merges entries whose barycenters contradict [constraints], given as pairs of entry positions. */
+private fun resolveConflicts(entries: List<Entry>, constraints: List<Pair<Int, Int>>): List<Entry> {
+    // Every entry is then a source, taken from the end, and none merge.
+    if (constraints.isEmpty()) return entries.asReversed()
+    val indegrees = IntArray(entries.size)
+    val incoming = List(entries.size) { mutableListOf<Entry>() }
+    val outgoing = List(entries.size) { mutableListOf<Int>() }
+    constraints.forEach { (source, target) ->
+        indegrees[target]++
+        outgoing[source] += target
     }
-    val sources = mapped.values.filterTo(mutableListOf()) { it.indegree == 0 }
-    val result = mutableListOf<MappedEntry>()
+    val sources = entries.indices.filterTo(mutableListOf()) { indegrees[it] == 0 }
+    val result = mutableListOf<Entry>()
     while (sources.isNotEmpty()) {
-        val entry = sources.removeLast()
+        val position = sources.removeLast()
+        val entry = entries[position]
         result += entry
-        entry.incoming.asReversed().forEach { source ->
+        incoming[position].asReversed().forEach { source ->
             if (!source.merged && (source.barycenter == null || entry.barycenter == null || source.barycenter!! >= entry.barycenter!!)) {
                 var sum = 0.0
                 var weight = 0
                 if (entry.weight > 0 && entry.barycenter != null) { sum += entry.barycenter!! * entry.weight; weight += entry.weight }
                 if (source.weight > 0 && source.barycenter != null) { sum += source.barycenter!! * source.weight; weight += source.weight }
-                entry.nodes = source.nodes + entry.nodes
+                entry.positions = source.positions + entry.positions
                 entry.barycenter = if (weight > 0) sum / weight else null
                 entry.weight = weight
                 entry.index = minOf(source.index, entry.index)
                 source.merged = true
             }
         }
-        entry.outgoing.forEach { target ->
-            target.incoming += entry
-            if (--target.indegree == 0) sources += target
+        outgoing[position].forEach { target ->
+            incoming[target] += entry
+            if (--indegrees[target] == 0) sources += target
         }
     }
-    return result.filterNot { it.merged }.map { ResolvedEntry(it.nodes, it.index, it.barycenter, it.weight) }
+    return result.filterNot { it.merged }
 }
 
-private fun sortEntries(entries: List<ResolvedEntry>, biasRight: Boolean): List<String> {
+private fun sortEntries(entries: List<Entry>, biasRight: Boolean): List<Entry> {
     val sortable = entries.filter { it.barycenter != null }.sortedWith { a, b ->
         val byBarycenter = a.barycenter!!.compareTo(b.barycenter!!)
         if (byBarycenter != 0) byBarycenter else if (biasRight) b.index - a.index else a.index - b.index
     }
     val unsortable = entries.filter { it.barycenter == null }.sortedByDescending { it.index }.toMutableList()
-    val groups = mutableListOf<List<String>>()
+    val result = ArrayList<Entry>(entries.size)
     var index = 0
-    fun consume() { while (unsortable.lastOrNull()?.index?.let { it <= index } == true) { groups += unsortable.removeLast().nodes; index++ } }
+    fun consume() {
+        while (unsortable.isNotEmpty() && unsortable.last().index <= index) { result += unsortable.removeLast(); index++ }
+    }
     consume()
-    sortable.forEach { entry -> index += entry.nodes.size; groups += entry.nodes; consume() }
-    return groups.flatten()
+    sortable.forEach { entry -> index += entry.positions.size; result += entry; consume() }
+    return result
 }
 
-private fun addSubgraphConstraints(graph: LayerGraph, constraints: Graph<Unit, Unit>, nodes: List<String>) {
-    val previous = hashMapOf<String, String>()
-    var rootPrevious: String? = null
-    nodes.forEach { id ->
-        var child = graph.parent(id)
-        while (child != null) {
-            val parent = graph.parent(child)
-            val old = if (parent != null) previous.put(parent, child) else rootPrevious.also { rootPrevious = child }
+/** Keeps subgraphs in the order that [nodes], a sorted layer, puts them in. */
+private fun addSubgraphConstraints(parents: IntArray, constraints: Constraints, nodes: IntArray) {
+    val previous = hashMapOf<Int, Int>()
+    nodes.forEach { node ->
+        var child = parents[node]
+        // Ends at the root, which has no parent and no siblings to keep in order.
+        while (parents[child] >= 0) {
+            val old = previous.put(parents[child], child)
             if (old != null && old != child) {
-                constraints.setEdge(old, child, Unit)
+                constraints.add(old, child)
                 break
             }
-            child = parent
+            child = parents[child]
         }
     }
 }
 
 internal fun order(graph: DagreGraph, custom: ((DagreGraph, List<List<String>>) -> Unit)? = null) {
-    if (custom != null) return custom(graph, initialOrder(graph))
-    val maximum = maxRank(graph)
-    val byRank = hashMapOf<Int, MutableList<String>>()
-    graph.nodes.forEach { id ->
-        val node = graph.node(id) ?: return@forEach
-        byRank.getOrPut(node.rank) { mutableListOf() } += id
-        if (node.minRank != null && node.maxRank != null) for (rank in node.minRank!!..node.maxRank!!) {
-            if (rank != node.rank) byRank.getOrPut(rank) { mutableListOf() } += id
-        }
+    val initial = initialOrder(graph)
+    if (custom != null) return custom(graph, initial)
+    initial.forEach { layer -> layer.forEachIndexed { index, id -> graph.node(id)?.order = index } }
+
+    // The sweeps work on node indices, and the index after the last node is the root of every layer.
+    val indexed = IndexedGraph(graph)
+    val root = indexed.size
+    val parents = IntArray(root + 1) { index -> if (index == root) -1 else graph.parent(indexed.ids[index])?.let(indexed::indexOf) ?: root }
+    val incoming = indexed.incoming()
+    val outgoing = indexed.outgoing()
+    val nodesByRank = indexed.nodesByRank()
+    val maximum = nodesByRank.lastIndex
+    // Unlike in nodesByRank, a subgraph belongs to every rank it spans.
+    val members = List(maximum + 1) { mutableListOf<Int>() }
+    indexed.labels.forEachIndexed { index, label ->
+        for (rank in (label.minRank ?: label.rank)..(label.maxRank ?: label.rank)) members.getOrNull(rank)?.add(index)
     }
-    val down = if (maximum >= 1) (1..maximum).map { buildLayerGraph(graph, it, true, byRank[it].orEmpty()) } else emptyList()
-    val up = if (maximum >= 1) (maximum - 1 downTo 0).map { buildLayerGraph(graph, it, false, byRank[it].orEmpty()) } else emptyList()
-    fun assign(layering: List<List<String>>) = layering.forEach { layer -> layer.forEachIndexed { index, id -> graph.node(id)?.order = index } }
-    var layering = initialOrder(graph)
-    assign(layering)
+    val builder = LayerBuilder(indexed, parents, root)
+    val down = (1..maximum).map { builder.build(it, members[it], incoming) }
+    val up = (maximum - 1 downTo 0).map { builder.build(it, members[it], outgoing) }
+
+    val order = IntArray(root) { indexed.labels[it].order }
     var bestCount = Int.MAX_VALUE
-    var best = layering
+    var best = emptyList<IntArray>()
     var noImprovement = 0
     var iteration = 0
     while (noImprovement < 4) {
-        val constraints = Graph<Unit, Unit>()
+        val constraints = Constraints()
         val layers = if (iteration % 2 == 1) down else up
-        layers.forEach { item ->
-            item.graph.nodes.forEach { id -> graph.node(id)?.let { item.graph.node(id)?.order = it.order } }
-            val sorted = sortSubgraph(item.graph, item.root, constraints, iteration % 4 >= 2)
-            sorted.nodes.forEachIndexed { index, id -> item.graph.node(id)?.order = index; graph.node(id)?.order = index }
-            addSubgraphConstraints(item.graph, constraints, sorted.nodes)
+        layers.forEach { layer ->
+            val sorted = sortSubgraph(layer, order, constraints, iteration % 4 >= 2).nodes
+            sorted.forEachIndexed { index, node -> order[node] = index }
+            addSubgraphConstraints(parents, constraints, sorted)
         }
-        layering = buildLayerMatrix(graph)
-        val count = crossCount(graph, layering)
+        val layering = nodesByRank.map { layer -> sortedByKey(layer) { order[it] } }
+        val count = crossCount(layering, outgoing)
         if (count < bestCount) { bestCount = count; best = layering; noImprovement = 0 } else noImprovement++
         iteration++
     }
-    assign(best)
+    best.forEach { layer -> layer.forEachIndexed { index, node -> order[node] = index } }
+    indexed.labels.forEachIndexed { index, label -> label.order = order[index] }
 }

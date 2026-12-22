@@ -7,106 +7,94 @@ import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
 
-private class Conflicts {
-    private val values = hashMapOf<String, MutableSet<String>>()
-    fun add(first: String, second: String) {
-        val (small, large) = if (first < second) first to second else second to first
-        values.getOrPut(small) { hashSetOf() } += large
-    }
-    fun has(first: String, second: String): Boolean {
-        val (small, large) = if (first < second) first to second else second to first
-        return large in values[small].orEmpty()
-    }
+/** Pairs of nodes that mustn't share a block, by index. */
+private class Conflicts(private val nodeCount: Int) {
+    private val pairs = hashSetOf<Long>()
+    private fun key(first: Int, second: Int) = min(first, second).toLong() * nodeCount + max(first, second)
+    fun add(first: Int, second: Int) { pairs += key(first, second) }
+    fun has(first: Int, second: Int): Boolean = pairs.isNotEmpty() && key(first, second) in pairs
 }
-private data class VerticalAlignment(val root: MutableMap<String, String>, val align: MutableMap<String, String>)
 
 internal fun position(graph: DagreGraph, nodeSeparation: Double, edgeSeparation: Double, rankSeparation: Double, alignment: Alignment?) {
     val simple = asNonCompoundGraph(graph)
+    val indexed = IndexedGraph(simple)
+    val layering = indexed.layers()
     var previousY = 0.0
-    buildLayerMatrix(simple).forEach { layer ->
-        val height = layer.maxOfOrNull { simple.node(it)?.height ?: 0.0 } ?: 0.0
-        layer.forEach { simple.node(it)?.y = previousY + height / 2 }
+    layering.forEach { layer ->
+        val height = layer.maxOfOrNull { indexed.labels[it].height } ?: 0.0
+        layer.forEach { indexed.labels[it].y = previousY + height / 2 }
         previousY += height + rankSeparation
     }
-    positionX(simple, nodeSeparation, edgeSeparation, alignment).forEach { (id, x) -> graph.node(id)?.x = x }
-    simple.nodes.forEach { id -> graph.node(id)?.y = simple.node(id)?.y ?: 0.0 }
+    positionX(simple, indexed, layering, nodeSeparation, edgeSeparation, alignment)
 }
 
-internal fun positionX(graph: DagreGraph, nodeSeparation: Double, edgeSeparation: Double, requested: Alignment?): Map<String, Double> {
-    val layering = buildLayerMatrix(graph)
-    val conflicts = Conflicts()
-    findType1Conflicts(graph, layering, conflicts)
-    findType2Conflicts(graph, layering, conflicts)
-    val all = linkedMapOf<String, MutableMap<String, Double>>()
-    listOf("u", "d").forEach { vertical ->
-        var adjusted = if (vertical == "u") layering else layering.asReversed()
-        listOf("l", "r").forEach { horizontal ->
-            if (horizontal == "r") adjusted = adjusted.map { it.asReversed() }
-            val neighbors: (String) -> List<String> = if (vertical == "u") {
-                { graph.predecessors(it).orEmpty() }
-            } else {
-                { graph.successors(it).orEmpty() }
-            }
-            val alignment = verticalAlignment(graph, adjusted, conflicts, neighbors)
-            val positions = horizontalCompaction(
-                graph, adjusted, alignment.root, alignment.align,
-                horizontal == "r", nodeSeparation, edgeSeparation,
-            )
-            if (horizontal == "r") positions.replaceAll { _, x -> -x }
-            all[vertical + horizontal] = positions
-            if (horizontal == "r") adjusted = adjusted.map { it.asReversed() }
+private fun positionX(
+    graph: DagreGraph,
+    indexed: IndexedGraph,
+    layering: List<IntArray>,
+    nodeSeparation: Double,
+    edgeSeparation: Double,
+    requested: Alignment?,
+) {
+    val labels = indexed.labels
+    val predecessors = indexed.ids.map { id -> graph.predecessors(id).orEmpty().map(indexed::indexOf).toIntArray() }
+    val successors = indexed.ids.map { id -> graph.successors(id).orEmpty().map(indexed::indexOf).toIntArray() }
+    val conflicts = Conflicts(indexed.size)
+    findType1Conflicts(labels, predecessors, layering, conflicts)
+    findType2Conflicts(labels, predecessors, layering, conflicts)
+    val placed = layering.flatMap { it.asList() }.toIntArray()
+    if (placed.isEmpty()) return
+    // One x-coordinate per node for each alignment: up-left, up-right, down-left and down-right.
+    val all = listOf(true, false).flatMap { up ->
+        val vertical = if (up) layering else layering.asReversed()
+        listOf(true, false).map { left ->
+            val adjusted = if (left) vertical else vertical.map { it.reversedArray() }
+            val roots = verticalAlignment(adjusted, conflicts, if (up) predecessors else successors)
+            val xs = horizontalCompaction(labels, adjusted, roots, !left, nodeSeparation, edgeSeparation)
+            if (!left) placed.forEach { xs[it] = -xs[it] }
+            xs
         }
     }
-    val narrowest = all.values.minByOrNull { xs ->
-        val minimum = xs.minOfOrNull { (id, x) -> x - (graph.node(id)?.width ?: 0.0) / 2 } ?: 0.0
-        val maximum = xs.maxOfOrNull { (id, x) -> x + (graph.node(id)?.width ?: 0.0) / 2 } ?: 0.0
-        maximum - minimum
-    }.orEmpty()
-    if (narrowest.isNotEmpty()) {
-        val targetMin = narrowest.values.minOrNull() ?: 0.0
-        val targetMax = narrowest.values.maxOrNull() ?: 0.0
-        all.forEach { (key, xs) ->
-            if (xs != narrowest) {
-                val delta = if (key.endsWith("l")) targetMin - (xs.values.minOrNull() ?: 0.0)
-                else targetMax - (xs.values.maxOrNull() ?: 0.0)
-                if (delta != 0.0) xs.replaceAll { _, x -> x + delta }
-            }
-        }
+    val narrowest = all.minBy { xs -> placed.maxOf { xs[it] + labels[it].width / 2 } - placed.minOf { xs[it] - labels[it].width / 2 } }
+    val targetMin = placed.minOf { narrowest[it] }
+    val targetMax = placed.maxOf { narrowest[it] }
+    all.forEachIndexed { index, xs ->
+        val delta = if (index % 2 == 0) targetMin - placed.minOf { xs[it] } else targetMax - placed.maxOf { xs[it] }
+        if (delta != 0.0) placed.forEach { xs[it] += delta }
     }
     val preferred = when (requested) {
-        Alignment.UP_LEFT -> "ul"
-        Alignment.UP_RIGHT -> "ur"
-        Alignment.DOWN_LEFT -> "dl"
-        Alignment.DOWN_RIGHT -> "dr"
+        Alignment.UP_LEFT -> all[0]
+        Alignment.UP_RIGHT -> all[1]
+        Alignment.DOWN_LEFT -> all[2]
+        Alignment.DOWN_RIGHT -> all[3]
         null -> null
     }
-    val result = linkedMapOf<String, Double>()
-    all["ul"].orEmpty().keys.forEach { id ->
-        if (preferred != null) result[id] = all[preferred]?.get(id) ?: 0.0
-        else {
-            val values = all.values.mapNotNull { it[id] }.sorted()
-            if (values.isNotEmpty()) result[id] = if (values.size >= 4) (values[1] + values[2]) / 2 else values[values.size / 2]
+    val values = DoubleArray(4)
+    placed.forEach { node ->
+        labels[node].x = if (preferred != null) preferred[node] else {
+            all.forEachIndexed { index, xs -> values[index] = xs[node] }
+            values.sort()
+            (values[1] + values[2]) / 2
         }
     }
-    return result
 }
 
-private fun findType1Conflicts(graph: DagreGraph, layering: List<List<String>>, conflicts: Conflicts) {
+private fun findType1Conflicts(labels: List<DagreNodeLabel>, predecessors: List<IntArray>, layering: List<IntArray>, conflicts: Conflicts) {
     for (rank in 1 until layering.size) {
         val north = layering[rank - 1]
         val south = layering[rank]
         var previous = 0
         var scan = 0
-        south.forEachIndexed { index, id ->
-            val other = if (graph.node(id)?.dummy != null) graph.predecessors(id)?.firstOrNull { graph.node(it)?.dummy != null } else null
-            val next = other?.let { graph.node(it)?.order } ?: north.size
+        south.forEachIndexed { index, node ->
+            val other = if (labels[node].dummy != null) predecessors[node].firstOrNull { labels[it].dummy != null } else null
+            val next = other?.let { labels[it].order } ?: north.size
             if (other != null || index == south.lastIndex) {
                 for (position in scan..index) {
                     val current = south[position]
-                    graph.predecessors(current).orEmpty().forEach { predecessor ->
-                        val predecessorPosition = graph.node(predecessor)?.order ?: 0
+                    predecessors[current].forEach { predecessor ->
+                        val predecessorPosition = labels[predecessor].order
                         if ((predecessorPosition < previous || next < predecessorPosition) &&
-                            !(graph.node(predecessor)?.dummy != null && graph.node(current)?.dummy != null)
+                            !(labels[predecessor].dummy != null && labels[current].dummy != null)
                         ) conflicts.add(predecessor, current)
                     }
                 }
@@ -117,13 +105,13 @@ private fun findType1Conflicts(graph: DagreGraph, layering: List<List<String>>, 
     }
 }
 
-private fun findType2Conflicts(graph: DagreGraph, layering: List<List<String>>, conflicts: Conflicts) {
-    fun scan(south: List<String>, start: Int, end: Int, previous: Int, next: Int) {
+private fun findType2Conflicts(labels: List<DagreNodeLabel>, predecessors: List<IntArray>, layering: List<IntArray>, conflicts: Conflicts) {
+    fun scan(south: IntArray, start: Int, end: Int, previous: Int, next: Int) {
         for (index in start until end) {
-            val id = south[index]
-            if (graph.node(id)?.dummy != null) graph.predecessors(id).orEmpty().forEach { predecessor ->
-                val node = graph.node(predecessor)
-                if (node?.dummy != null && (node.order < previous || node.order > next)) conflicts.add(predecessor, id)
+            val node = south[index]
+            if (labels[node].dummy != null) predecessors[node].forEach { predecessor ->
+                val label = labels[predecessor]
+                if (label.dummy != null && (label.order < previous || label.order > next)) conflicts.add(predecessor, node)
             }
         }
     }
@@ -133,116 +121,127 @@ private fun findType2Conflicts(graph: DagreGraph, layering: List<List<String>>, 
         var previousNorth = -1
         var nextNorth = 0
         var southPosition = 0
-        south.forEachIndexed { lookahead, id ->
-            if (graph.node(id)?.dummy == DummyType.BORDER) {
-                graph.predecessors(id)?.firstOrNull()?.let { predecessor ->
-                    nextNorth = graph.node(predecessor)?.order ?: 0
+        // Scanning the rest of the layer again from the same place finds the same conflicts.
+        var scanned: Pair<Int, Int>? = null
+        south.forEachIndexed { lookahead, node ->
+            if (labels[node].dummy == DummyType.BORDER) {
+                predecessors[node].firstOrNull()?.let { predecessor ->
+                    nextNorth = labels[predecessor].order
                     scan(south, southPosition, lookahead, previousNorth, nextNorth)
                     southPosition = lookahead
                     previousNorth = nextNorth
                 }
             }
-            scan(south, southPosition, south.size, nextNorth, north.size)
+            val rest = southPosition to nextNorth
+            if (scanned != rest) {
+                scanned = rest
+                scan(south, southPosition, south.size, nextNorth, north.size)
+            }
         }
     }
 }
 
-private fun verticalAlignment(
-    graph: DagreGraph,
-    layering: List<List<String>>,
-    conflicts: Conflicts,
-    neighborsOf: (String) -> List<String>,
-): VerticalAlignment {
-    val roots = linkedMapOf<String, String>()
-    val alignments = linkedMapOf<String, String>()
-    val positions = hashMapOf<String, Int>()
-    layering.forEach { layer -> layer.forEachIndexed { index, id -> roots[id] = id; alignments[id] = id; positions[id] = index } }
+/** Aligns nodes with their median neighbors into blocks. Gives each node's block root, or -1 outside [layering]. */
+private fun verticalAlignment(layering: List<IntArray>, conflicts: Conflicts, neighborsOf: List<IntArray>): IntArray {
+    val roots = IntArray(neighborsOf.size) { -1 }
+    val alignments = IntArray(neighborsOf.size) { -1 }
+    val positions = IntArray(neighborsOf.size)
+    layering.forEach { layer -> layer.forEachIndexed { index, node -> roots[node] = node; alignments[node] = node; positions[node] = index } }
     layering.forEach { layer ->
         var previous = -1
-        layer.forEach { id ->
-            val neighbors = neighborsOf(id).sortedBy { positions[it] ?: 0 }
+        layer.forEach { node ->
+            val neighbors = sortedByKey(neighborsOf[node]) { positions[it] }
             if (neighbors.isNotEmpty()) {
                 val middle = (neighbors.size - 1) / 2.0
                 for (index in floor(middle).toInt()..ceil(middle).toInt()) {
                     val neighbor = neighbors[index]
-                    val position = positions[neighbor] ?: 0
-                    if (alignments[id] == id && previous < position && !conflicts.has(id, neighbor)) {
-                        roots[neighbor]?.let { neighborRoot ->
-                            alignments[neighbor] = id
-                            alignments[id] = neighborRoot
-                            roots[id] = neighborRoot
-                            previous = position
-                        }
+                    val position = positions[neighbor]
+                    if (alignments[node] == node && previous < position && roots[neighbor] >= 0 && !conflicts.has(node, neighbor)) {
+                        alignments[neighbor] = node
+                        alignments[node] = roots[neighbor]
+                        roots[node] = roots[neighbor]
+                        previous = position
                     }
                 }
             }
         }
     }
-    return VerticalAlignment(roots, alignments)
+    return roots
+}
+
+/** Block roots, with an edge between blocks that are next to each other in some layer. Lists are in insertion order. */
+private class BlockGraph(nodeCount: Int) {
+    val nodes = mutableListOf<Int>()
+    val sources = mutableListOf<Int>()
+    val targets = mutableListOf<Int>()
+    val separations = mutableListOf<Double>()
+    val incoming = List(nodeCount) { ArrayList<Int>(0) }
+    val outgoing = List(nodeCount) { ArrayList<Int>(0) }
 }
 
 private fun horizontalCompaction(
-    graph: DagreGraph,
-    layering: List<List<String>>,
-    roots: Map<String, String>,
-    alignments: Map<String, String>,
+    labels: List<DagreNodeLabel>,
+    layering: List<IntArray>,
+    roots: IntArray,
     reverseSeparation: Boolean,
     nodeSeparation: Double,
     edgeSeparation: Double,
-): MutableMap<String, Double> {
-    val blocks = Graph<Unit, Double>()
+): DoubleArray {
+    val blocks = BlockGraph(roots.size)
+    val added = BooleanArray(roots.size)
     layering.forEach { layer ->
-        var previous: String? = null
-        layer.forEach { id ->
-            val root = roots[id] ?: return@forEach
-            blocks.setNode(root, Unit)
-            val old = previous
-            if (old != null) roots[old]?.let { oldRoot ->
-                val separation = separation(graph, id, old, reverseSeparation, nodeSeparation, edgeSeparation)
-                blocks.setEdge(oldRoot, root, max(separation, blocks.edge(oldRoot, root) ?: 0.0))
+        layer.forEachIndexed { index, node ->
+            val root = roots[node]
+            if (!added[root]) { added[root] = true; blocks.nodes += root }
+            if (index == 0) return@forEachIndexed
+            val previous = layer[index - 1]
+            val previousRoot = roots[previous]
+            val separation = separation(labels[node], labels[previous], reverseSeparation, nodeSeparation, edgeSeparation)
+            val edge = blocks.outgoing[previousRoot].firstOrNull { blocks.targets[it] == root }
+            if (edge != null) blocks.separations[edge] = max(separation, blocks.separations[edge])
+            else {
+                blocks.outgoing[previousRoot] += blocks.targets.size
+                blocks.incoming[root] += blocks.targets.size
+                blocks.sources += previousRoot
+                blocks.targets += root
+                blocks.separations += max(separation, 0.0)
             }
-            previous = id
         }
     }
-    val xs = linkedMapOf<String, Double>()
-    val visited = hashSetOf<String>()
-    val stack = ArrayDeque<String>().apply { addAll(blocks.nodes) }
+    val xs = DoubleArray(roots.size)
+    val visited = BooleanArray(roots.size)
+    val stack = ArrayDeque(blocks.nodes)
     while (stack.isNotEmpty()) {
-        val id = stack.removeLast()
-        if (id in visited) {
-            xs[id] = blocks.inEdges(id).orEmpty().maxOfOrNull { edge -> (xs[edge.source] ?: 0.0) + (blocks.edge(edge.id) ?: 0.0) } ?: 0.0
+        val node = stack.removeLast()
+        if (visited[node]) {
+            xs[node] = blocks.incoming[node].maxOfOrNull { xs[blocks.sources[it]] + blocks.separations[it] } ?: 0.0
         } else {
-            visited += id; stack += id; blocks.predecessors(id).orEmpty().forEach(stack::add)
+            visited[node] = true; stack += node; blocks.incoming[node].forEach { stack += blocks.sources[it] }
         }
     }
-    visited.clear()
+    visited.fill(false)
     stack.addAll(blocks.nodes)
     val excludedBorder = if (reverseSeparation) BorderType.LEFT else BorderType.RIGHT
     while (stack.isNotEmpty()) {
-        val id = stack.removeLast()
-        if (id in visited) {
-            val minimum = blocks.outEdges(id).orEmpty().minOfOrNull { edge ->
-                (xs[edge.target] ?: Double.POSITIVE_INFINITY) - (blocks.edge(edge.id) ?: 0.0)
-            }
-            if (minimum != null && minimum.isFinite() && graph.node(id)?.borderType != excludedBorder) xs[id] = max(xs[id] ?: 0.0, minimum)
+        val node = stack.removeLast()
+        if (visited[node]) {
+            val minimum = blocks.outgoing[node].minOfOrNull { xs[blocks.targets[it]] - blocks.separations[it] }
+            if (minimum != null && minimum.isFinite() && labels[node].borderType != excludedBorder) xs[node] = max(xs[node], minimum)
         } else {
-            visited += id; stack += id; blocks.successors(id).orEmpty().forEach(stack::add)
+            visited[node] = true; stack += node; blocks.outgoing[node].forEach { stack += blocks.targets[it] }
         }
     }
-    alignments.keys.forEach { id -> roots[id]?.let { xs[id] = xs[it] ?: 0.0 } }
+    layering.forEach { layer -> layer.forEach { xs[it] = xs[roots[it]] } }
     return xs
 }
 
 private fun separation(
-    graph: DagreGraph,
-    current: String,
-    previous: String,
+    currentLabel: DagreNodeLabel,
+    previousLabel: DagreNodeLabel,
     reverse: Boolean,
     nodeSeparation: Double,
     edgeSeparation: Double,
 ): Double {
-    val currentLabel = graph.node(current) ?: return 0.0
-    val previousLabel = graph.node(previous) ?: return 0.0
     var result = currentLabel.width / 2
     var delta = when (currentLabel.labelPosition) {
         LabelPosition.LEFT -> -currentLabel.width / 2

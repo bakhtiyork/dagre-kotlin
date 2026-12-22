@@ -146,12 +146,13 @@ private fun assignCompoundRanks(graph: DagreGraph) {
 }
 
 private fun insertSelfEdges(graph: DagreGraph, selfEdges: Map<String, List<SelfEdge>>) {
-    buildLayerMatrix(graph).forEach { layer ->
+    val indexed = IndexedGraph(graph)
+    indexed.layers().forEach { layer ->
         var shift = 0
-        layer.forEachIndexed { index, id ->
-            val node = graph.node(id) ?: return@forEachIndexed
+        layer.forEachIndexed { index, position ->
+            val node = indexed.labels[position]
             node.order = index + shift
-            selfEdges[id].orEmpty().forEach { self ->
+            selfEdges[indexed.ids[position]].orEmpty().forEach { self ->
                 shift++
                 graph.setNode(graph.uniqueId("_se"), DagreNodeLabel(self.label.width, self.label.height).also {
                     it.rank = node.rank
