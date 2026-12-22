@@ -36,15 +36,21 @@ private fun dfsFeedbackArcSet(graph: DagreGraph): List<Edge> {
     val result = mutableListOf<Edge>()
     val visited = hashSetOf<String>()
     val active = hashSetOf<String>()
-    fun dfs(id: String) {
+    val stack = ArrayDeque<Pair<String, Iterator<Edge>>>()
+    fun enter(id: String) {
         if (!visited.add(id)) return
         active += id
-        graph.outEdges(id).orEmpty().forEach { edge ->
-            if (edge.target in active) result += edge else dfs(edge.target)
-        }
-        active -= id
+        stack += id to graph.outEdges(id).orEmpty().iterator()
     }
-    graph.nodes.forEach(::dfs)
+    graph.nodes.forEach { start ->
+        enter(start)
+        while (stack.isNotEmpty()) {
+            val (id, edges) = stack.last()
+            if (!edges.hasNext()) { stack.removeLast(); active -= id; continue }
+            val edge = edges.next()
+            if (edge.target in active) result += edge else enter(edge.target)
+        }
+    }
     return result
 }
 
