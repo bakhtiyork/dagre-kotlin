@@ -26,3 +26,9 @@ dependencies {
 tasks.test {
     useJUnitPlatform()
 }
+
+tasks.register<JavaExec>("benchmark") {
+    description = "Times layout of random graphs."
+    classpath = sourceSets.test.get().runtimeClasspath
+    mainClass = "io.github.bakhtiyork.dagre.LayoutBenchmarkKt"
+}
